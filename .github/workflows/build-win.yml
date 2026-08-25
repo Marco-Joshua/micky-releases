@@ -1,0 +1,145 @@
+name: Build Windows
+
+# 이 워크플로가 여기(공개 저장소)에 있는 이유: GitHub Actions 는 public 저장소에서
+# 무료·무제한이다. 2026-08-25 에 Marco-Joshua 계정의 월 무료 분량(2,000분)이 소진되어
+# private 저장소(micky-product)의 윈도우 빌드가 결제 벽에 막혔고, 빌드 워크플로만
+# 이쪽으로 옮겼다.
+#
+# 소스는 노출되지 않는다 — private 저장소를 읽기 전용 배포 키로 일회용 러너 VM 안에
+# 체크아웃해 빌드하고, 공개되는 것은 이 파일과 결과물 설치 파일(원래도 공개)뿐이다.
+#
+# 수동 트리거 전용. 외부인은 실행할 수 없고(쓰기 권한 필요), 포크 PR 로는 시크릿이
+# 전달되지 않는다. 쓰는 시크릿 2개:
+#   MICKY_PRODUCT_DEPLOY_KEY — micky-product 읽기 전용 배포 키 (체크아웃용)
+#   APP_ENV_SHIPPABLE        — 번들에 실리는 공개 클라이언트 값 10개
+#                              (Supabase anon·OAuth client id·PostHog·Sentry DSN —
+#                               전부 배포된 모든 DMG 안에 평문으로 이미 존재)
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'micky-product branch or SHA to build'
+        required: false
+        default: 'main'
+
+jobs:
+  build:
+    name: NSIS installer (x64)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: app
+
+    steps:
+      # 워크스페이스 전체를 private 소스로 채운다. 이 저장소(micky-releases)의
+      # 내용물은 빌드에 필요 없다.
+      - uses: actions/checkout@v4
+        with:
+          repository: Marco-Joshua/micky-product
+          ref: ${{ inputs.ref || 'main' }}
+          ssh-key: ${{ secrets.MICKY_PRODUCT_DEPLOY_KEY }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      # pnpm layout is load-bearing: `npm install` here corrupts it and
+      # electron-builder then fails to scandir the repo. See CLAUDE.md §9.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Compiles better-sqlite3 + sharp against Electron's ABI, for win32-x64.
+      # This is the step a macOS runner physically cannot do for us.
+      - name: Rebuild native modules for Electron
+        run: pnpm rebuild:electron
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+        env:
+          ANTHROPIC_API_KEY: ''
+          OPENAI_API_KEY: ''
+
+      # `pnpm test` swaps better-sqlite3 to the Node ABI to run Vitest. Leaving
+      # it that way ships an app that cannot open its own database.
+      - name: Restore Electron ABI after tests
+        run: pnpm rebuild:electron
+
+      # .env.production is what electron-builder ships as Resources/.env. It is
+      # DERIVED, never committed. The secret holds only already-public values —
+      # no vendor keys, no service role. We still run the filter over it rather
+      # than writing the file directly, so the allowlist stays the single thing
+      # standing between a secret and a shipped bundle, on every platform.
+      - name: Materialise shippable env
+        shell: bash
+        run: |
+          printf '%s\n' "$APP_ENV_SHIPPABLE" > .env
+          BUILD_PROXY_MODE=1 node scripts/build-env-production.mjs
+          test -s .env.production || { echo "FAIL: .env.production is empty"; exit 1; }
+        env:
+          APP_ENV_SHIPPABLE: ${{ secrets.APP_ENV_SHIPPABLE }}
+
+      - name: Build renderer + main
+        run: pnpm build
+
+      # No code signing. Windows, unlike macOS Gatekeeper, still RUNS an unsigned
+      # binary — SmartScreen just warns ("추가 정보 → 실행"). An OV/EV certificate
+      # is a launch prerequisite, not a testing one.
+      - name: Package NSIS installer
+        run: npx electron-builder --win --x64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      # Packaging exit 0 is not evidence the app runs — that is the whole lesson
+      # of the 0.2.25 brick. We cannot launch it on a headless runner, so we at
+      # least assert the pieces whose absence caused past bricks.
+      # ★ 시크릿 게이트 — 2026-08-14 에 asar 안에서 원본 .env(33키)가 발견됐다.
+      - name: Assert no secrets in the bundle
+        shell: bash
+        run: |
+          root=$(find dist -maxdepth 1 -type d -name 'win-unpacked*' | head -1)
+          node scripts/assert-no-secrets-in-bundle.mjs "$root/resources/app.asar" "$root/resources"
+
+      - name: Assert the bundle is not hollow
+        shell: bash
+        run: |
+          set -e
+          root=$(find dist -maxdepth 1 -type d -name 'win-unpacked*' | head -1)
+          test -n "$root" || { echo "FAIL: no win-unpacked/ — electron-builder produced nothing"; exit 1; }
+          test -f "$root/resources/.env" || { echo "FAIL: Resources/.env missing"; exit 1; }
+          test -f "$root/resources/app.asar" || { echo "FAIL: app.asar missing"; exit 1; }
+          find "$root/resources" -name 'better_sqlite3.node' | grep -q . \
+            || { echo "FAIL: better_sqlite3.node not in the bundle — the app cannot open its DB"; exit 1; }
+          find "$root/resources" -path '*onnxruntime*' -name '*.node' | grep -q . \
+            || { echo "FAIL: onnxruntime binding missing — speaker recognition cannot load"; exit 1; }
+          find dist -maxdepth 1 -name '*.exe' | grep -q . \
+            || { echo "FAIL: no installer .exe"; exit 1; }
+          echo "Bundle contains: app.asar, .env, better-sqlite3, onnxruntime, installer."
+
+      # 결과물은 이 저장소(micky-releases)의 win-build 프리릴리스로. 아티팩트 쿼터를
+      # 안 쓰는 이유는 micky-product 의 옛 워크플로 주석 참조(2026-07-29 사고 2회).
+      - name: Publish installer to the win-build release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          exe=$(find dist -maxdepth 1 -name '*.exe' | head -1)
+          test -n "$exe" || { echo "FAIL: no installer to publish"; exit 1; }
+          tag=win-build
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Windows build output" \
+              --notes "Latest Windows installer built by CI. Overwritten every run; not a user-facing release."
+          gh release upload "$tag" "$exe" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "published: $(basename "$exe")"
